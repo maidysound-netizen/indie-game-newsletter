@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""
+인디 게임 개발자 뉴스레터 에이전트
+
+나는 인디 게임 개발자에게 엔진 업데이트·게임잼·플랫폼 정책 소식을
+매일 아침 보낸다. 독자는 이 소식을 보고 오늘 작업에 반영할지 정할 수 있다.
+
+5단계 파이프라인 (노드):
+  collect -> select -> report -> verify -> publish
+
+- collect : 공식 RSS 3곳(itch.io / Godot / GameFromScratch)에서 수집
+- select  : 항목별 점수 + 소스 다양성으로 3~5건 선별, 탈락 이유 기록
+- report  : headline / summary / why 세 칸 작성 (OpenAI 키가 있으면 LLM, 없으면 추출식)
+- verify  : 숫자·버전은 코드로 원문 대조, 실패 시 1회 재작성 후에도 실패하면 건너뜀
+- publish : Discord 카드 전송 + Threads에 바로 올릴 수 있는 글(500자 이내 체인) 생성
+
+사용법:
+  DRY_RUN=1 python newsletter.py          # 보내지 않고 결과만 확인 (짝 리뷰용)
+  python newsletter.py --dry-run --days 14
+  DISCORD_WEBHOOK_URL=... python newsletter.py   # 실제 발행
+  python newsletter.py --self-test-verify        # 검수가 틀린 요약을 잡는지 테스트
+
+키는 환경변수로만 받는다. 코드와 저장소에 키/웹훅을 적지 않는다.
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+import requests
+
+# ---------------------------------------------------------------- 설정
+
+SOURCES = [
+    ("itch.io", "https://itch.io/blog.rss"),
+    ("Godot Engine", "https://godotengine.org/rss.xml"),
+    ("GameFromScratch", "https://gamefromscratch.com/feed/"),
+]
+
+# 선별 기준: 독자(인디 게임 개발자)가 오늘 작업에 반영할 만한 소식인가
+# 카테고리별 키워드와 가중치. 점수와 탈락 이유를 기록으로 남긴다.
+CATEGORIES = [
+    ("릴리스/업데이트", 3, ["release", "released", "update", "version", "beta", "stable", "patch", "launch"]),
+    ("게임잼/공모", 3, ["game jam", "jam", "contest", "competition", "submission", "deadline"]),
+    ("플랫폼 정책/수익", 3, ["policy", "fee", "revenue", "payout", "store", "steam", "pricing", "tax"]),
+    ("엔진/도구", 2, ["engine", "editor", "tool", "plugin", "sdk", "api", "godot", "unity", "unreal", "blender"]),
+    ("튜토리얼/사례", 1, ["tutorial", "guide", "how to", "devlog", "postmortem", "case study"]),
+]
+PENALTY = [("세일/번들 홍보", -2, ["sale", "bundle", "discount", "% off", "giveaway"])]
+
+MIN_SUMMARY = 60          # 이보다 짧은 요약은 브리핑 근거로 쓰지 않는다
+THREADS_LIMIT = 500       # Threads 게시물 글자 수 제한
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+KST = timezone(timedelta(hours=9))
+
+
+# ---------------------------------------------------------------- 유틸
+
+def strip_tags(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def parse_date(value):
+    if not value:
+        return None
+    try:
+        dt = parsedate_to_datetime(value)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def link_key(url):
+    return re.sub(r"utm_\w+=[^&]*&?", "", url or "").rstrip("?&/")
+
+
+def numbers_in(text):
+    """버전·금액·날짜처럼 틀리면 안 되는 숫자 토큰을 뽑는다."""
+    return set(re.findall(r"\d+(?:[.,]\d+)*%?", text or ""))
+
+
+# ---------------------------------------------------------------- 1. collect
+
+def load_feed(name, url, timeout=20):
+    resp = requests.get(url, timeout=timeout, headers={"User-Agent": "indie-game-newsletter/1.0"})
+    resp.raise_for_status()
+    root = ET.fromstring(resp.content)
+    items = []
+    # RSS 2.0 (channel/item)과 Atom (entry) 모두 처리
+    nodes = root.findall(".//item")
+    if not nodes:
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        nodes = root.findall(".//a:entry", ns)
+    for node in nodes:
+        def text_of(*tags):
+            for tag in tags:
+                el = node.find(tag)
+                if el is not None and el.text:
+                    return el.text.strip()
+                el = node.find(f"a:{tag}", {"a": "http://www.w3.org/2005/Atom"})
+                if el is not None and el.text:
+                    return el.text.strip()
+            return ""
+        link = text_of("link")
+        if not link:  # Atom은 link href 속성
+            el = node.find("a:link", {"a": "http://www.w3.org/2005/Atom"})
+            link = el.get("href", "") if el is not None else ""
+        summary = strip_tags(text_of("description", "summary", "content"))
+        title = strip_tags(text_of("title"))
+        # 일부 피드는 요약 앞에 "사이트명 + 제목"을 반복한다. 앞부분 중복 제거
+        for prefix in (f"GameFromScratch.com {title} ", f"{title} "):
+            if summary.startswith(prefix):
+                summary = summary[len(prefix):]
+                break
+        items.append({
+            "title": title,
+            "url": link,
+            "source": name,
+            "at": parse_date(text_of("pubDate", "published", "updated")),
+            "summary": summary,
+        })
+    return items
+
+
+def collect(state):
+    days = state["days"]
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    items, dead = [], []
+    for name, url in SOURCES:
+        try:
+            feed_items = load_feed(name, url)
+        except Exception as exc:  # 한 소스가 죽어도 전체는 멈추지 않는다
+            dead.append(name)
+            state["log"].append(f"[collect] {name} 응답 없음 ({type(exc).__name__}) - 건너뜀")
+            continue
+        fresh = [it for it in feed_items if it["at"] is None or it["at"] >= cutoff]
+        state["log"].append(f"[collect] {name}: 피드 {len(feed_items)}건 중 최근 {days}일 {len(fresh)}건")
+        items += fresh
+    # 중복 제거 (같은 주소는 한 번만)
+    seen, unique = set(), []
+    for it in items:
+        key = link_key(it["url"])
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(it)
+    state["collected"] = unique
+    state["log"].append(
+        f"[collect] 총 {len(unique)}건 수집" + (f", 응답 없음 {dead}" if dead else ", 응답 없음 없음"))
+    return state
+
+
+# ---------------------------------------------------------------- 2. select
+
+def score_item(item, now):
+    text = f"{item['title']} {item['summary']}".lower()
+    score, reasons = 0, []
+    for label, weight, keywords in CATEGORIES + PENALTY:
+        hit = [kw for kw in keywords if kw in text]
+        if hit:
+            score += weight
+            reasons.append(f"{label}({weight:+d}: {', '.join(hit[:2])})")
+    if item["at"]:
+        age_days = (now - item["at"]).days
+        if age_days <= 2:
+            score += 2
+            reasons.append("최근 2일(+2)")
+        elif age_days <= 7:
+            score += 1
+            reasons.append("최근 7일(+1)")
+    if len(item["summary"]) < MIN_SUMMARY:
+        score -= 2
+        reasons.append(f"요약 짧음({len(item['summary'])}자, -2)")
+    return score, reasons
+
+
+def select(state):
+    now = datetime.now(timezone.utc)
+    scored = []
+    for item in state["collected"]:
+        score, reasons = score_item(item, now)
+        scored.append({**item, "score": score, "score_reasons": reasons})
+    scored.sort(key=lambda x: x["score"], reverse=True)
+
+    # 같은 사건 중복 방지: 같은 엔진+버전(예: Godot 4.8 RC와 Godot 4.8 출시)은 하나만
+    def event_key(item):
+        m = re.search(r"(godot|unity|unreal|phaser|gamemaker)\D{0,12}(\d+\.\d+)",
+                      item["title"].lower())
+        return m.groups() if m else None
+
+    # 소스 다양성: 한 소스에서 최대 2건까지만 뽑아 3개 소스가 골고루 들어가게
+    picked, per_source, rejected = [], {}, []
+    for item in scored:
+        if event_key(item) and event_key(item) in {event_key(p) for p in picked}:
+            rejected.append({**item, "reject_reason": "같은 사건 중복 (엔진+버전 동일)"})
+        elif len(picked) >= state["limit"]:
+            rejected.append({**item, "reject_reason": "상위 건수 초과"})
+        elif per_source.get(item["source"], 0) >= 2:
+            rejected.append({**item, "reject_reason": f"{item['source']}에서 이미 2건 선별"})
+        elif item["score"] <= 0:
+            rejected.append({**item, "reject_reason": "기준 점수 미달"})
+        else:
+            picked.append(item)
+            per_source[item["source"]] = per_source.get(item["source"], 0) + 1
+    # 2차 보충: 상한 때문에 limit에 못 미치면 소스당 3건까지 풀어 채운다
+    # (기준 점수 미달은 끝까지 제외. 보충된 건은 기록에 표시)
+    if len(picked) < state["limit"]:
+        for item in list(rejected):
+            if len(picked) >= state["limit"]:
+                break
+            if item["reject_reason"] in ("기준 점수 미달",) or "같은 사건" in item["reject_reason"]:
+                continue
+            if per_source.get(item["source"], 0) >= 3:
+                continue
+            item = {**item, "score_reasons": item["score_reasons"] + ["2차 보충(소스 상한 완화)"]}
+            picked.append(item)
+            per_source[item["source"]] = per_source.get(item["source"], 0) + 1
+            rejected.remove(next(r for r in rejected if r["url"] == item["url"]))
+
+    state["picked"] = picked
+    state["selection_record"] = [
+        {"title": p["title"], "source": p["source"], "score": p["score"],
+         "reasons": p["score_reasons"], "result": "선별"}
+        for p in picked
+    ] + [
+        {"title": r["title"], "source": r["source"], "score": r["score"],
+         "reasons": r["score_reasons"], "result": f"탈락: {r['reject_reason']}"}
+        for r in rejected
+    ]
+    state["log"].append(f"[select] 후보 {len(scored)}건 중 {len(picked)}건 선별 "
+                         f"(점수 {sorted([p['score'] for p in picked], reverse=True)})")
+    for r in rejected[:5]:
+        state["log"].append(f"[select] 탈락 예: {r['title'][:50]} (점수 {r['score']}, {r['reject_reason']})")
+    return state
+
+
+# ---------------------------------------------------------------- LLM (선택)
+
+def llm_json(system, user):
+    """OpenAI 키가 있을 때만 호출. 없으면 None을 돌려 추출식 경로로 간다."""
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key:
+        return None
+    resp = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}"},
+        json={"model": MODEL, "temperature": 0,
+              "response_format": {"type": "json_object"},
+              "messages": [{"role": "system", "content": system},
+                           {"role": "user", "content": user}]},
+        timeout=60)
+    resp.raise_for_status()
+    return json.loads(resp.json()["choices"][0]["message"]["content"])
+
+
+# ---------------------------------------------------------------- 3. report
+
+WHY_BY_CATEGORY = {
+    "릴리스/업데이트": "쓰는 도구/엔진의 새 버전이면 업그레이드 시점과 깨지는 변경을 미리 확인할 수 있어요.",
+    "게임잼/공모": "마감이 있는 기회라, 참가할지 지금 정해야 준비 시간을 확보할 수 있어요.",
+    "플랫폼 정책/수익": "수수료·정책 변화는 출시 계획과 수익 계산에 바로 영향을 줘요.",
+    "엔진/도구": "작업 흐름을 줄여줄 도구인지, 지금 프로젝트에 붙일 가치가 있는지 판단할 재료예요.",
+    "튜토리얼/사례": "다른 개발자의 시행착오를 빌려 같은 실수를 피할 수 있어요.",
+}
+
+
+def draft(item):
+    given = item["summary"]
+    out = llm_json(
+        "당신은 인디 게임 개발자를 위한 뉴스레터 편집자입니다. "
+        "받은 요약에 있는 내용만으로 한국어 브리핑을 씁니다. "
+        "headline, summary, why 세 칸을 JSON으로 답하세요. "
+        "why는 독자에게 어떤 의미인지 한 문장, 새 숫자나 사실을 만들지 마세요.",
+        f"[제목]\n{item['title']}\n\n[받은 요약]\n{given}")
+    if out and out.get("headline") and out.get("summary"):
+        return {"headline": out["headline"], "summary": out["summary"],
+                "why": out.get("why", ""), "given": given, "item": item, "writer": "llm"}
+    # 추출식 폴백: 요약 앞 두 문장 + 카테고리 기반 why
+    sentences = re.split(r"(?<=[.!?])\s+", given)
+    summary = " ".join(sentences[:2])[:300]
+    category = next((label for label, _, _ in CATEGORIES
+                     if any(label in r for r in item["score_reasons"])), None)
+    return {"headline": item["title"], "summary": summary,
+            "why": WHY_BY_CATEGORY.get(category, "인디 개발 작업에 참고할 소식이에요."),
+            "given": given, "item": item, "writer": "extractive"}
+
+
+def report(state):
+    drafted = []
+    for item in state["picked"]:
+        if len(item["summary"]) < MIN_SUMMARY:
+            state["log"].append(f"[report] 요약이 짧아 제외: {item['title'][:50]}")
+            continue
+        drafted.append(draft(item))
+    state["drafted"] = drafted
+    state["log"].append(f"[report] 브리핑 {len(drafted)}건 작성 "
+                         f"(작성 방식: {sorted({d['writer'] for d in drafted}) or '없음'})")
+    return state
+
+
+# ---------------------------------------------------------------- 4. verify
+
+def check(d):
+    """근거(받은 요약)와 대조. (통과 여부, 실패 이유 목록)"""
+    problems = []
+    given_numbers = numbers_in(d["given"] + " " + d["item"]["title"])
+    for field in ("headline", "summary"):
+        extra = numbers_in(d[field]) - given_numbers
+        if extra:
+            problems.append(f"{field}에 근거에 없는 숫자 {sorted(extra)}")
+    why_extra = numbers_in(d["why"]) - given_numbers
+    if why_extra:
+        problems.append(f"why에 새 사실로 보이는 숫자 {sorted(why_extra)}")
+    if not d["item"]["url"]:
+        problems.append("원문 링크 없음")
+    if len(d["summary"]) < 20:
+        problems.append("요약이 너무 짧음")
+    # LLM 판정 (키가 있을 때): 과장/잘못된 해석 검사
+    verdict = llm_json(
+        "브리핑이 받은 요약으로 뒷받침되는지 검사하세요. "
+        "headline과 summary는 받은 요약에 근거해야 하고, why는 해석은 괜찮지만 "
+        "새 숫자·이름·날짜를 주장하면 불합격입니다. "
+        '{"pass": true/false, "reason": "이유"} JSON으로 답하세요.',
+        f"[받은 요약]\n{d['given']}\n\n[headline]\n{d['headline']}\n"
+        f"[summary]\n{d['summary']}\n[why]\n{d['why']}")
+    if verdict is not None and not verdict.get("pass", True):
+        problems.append(f"LLM 검수 불합격: {verdict.get('reason', '')}")
+    return (not problems), problems
+
+
+def verify(state):
+    verified = []
+    for d in state["drafted"]:
+        ok, problems = check(d)
+        if not ok:
+            state["log"].append(f"[verify] 불합격: {d['headline'][:40]} - {problems} → 1회 재작성")
+            # 재작성: 추출식으로 다시 써서 근거 밖 내용을 제거
+            retry = draft({**d["item"], "summary": d["given"]})
+            retry["writer"] = "extractive-retry"
+            ok, problems = check(retry)
+            if ok:
+                verified.append(retry)
+                state["log"].append("[verify] 재작성 후 통과")
+                continue
+            state["log"].append(f"[verify] 재작성 후에도 불합격 {problems} → 건너뜀 (발행은 계속)")
+            continue
+        verified.append(d)
+    state["verified"] = verified
+    state["log"].append(f"[verify] {len(state['drafted'])}건 중 {len(verified)}건 통과")
+    return state
+
+
+# ---------------------------------------------------------------- 5. publish
+
+def build_embeds(day, articles):
+    embeds = [{"title": f"🎮 인디 게임 브리핑 {day}",
+               "description": "엔진 업데이트·게임잼·플랫폼 정책 중 오늘 볼 만한 소식이에요.",
+               "color": 0x7C5CFF}]
+    for i, d in enumerate(articles, 1):
+        embeds.append({
+            "title": f"{i}. {d['headline']}"[:256],
+            "url": d["item"]["url"],
+            "description": (f"{d['summary']}\n\n💡 {d['why']}")[:4096],
+            "footer": {"text": f"{d['item']['source']} · 선별 점수 {d['item']['score']}"},
+            "color": 0x2B2D42,
+        })
+    return embeds
+
+
+def build_threads_posts(day, articles):
+    """Threads에 그대로 올릴 수 있는 글 체인. 각 글 500자 이내."""
+    posts = [f"🎮 인디 게임 브리핑 {day}\n\n"
+             f"엔진 업데이트·게임잼·플랫폼 정책 중 오늘 볼 만한 {len(articles)}건 골랐어요. "
+             f"아래 스레드로 이어집니다 👇\n\n#인디게임 #게임개발"]
+    for i, d in enumerate(articles, 1):
+        text = (f"{i}/{len(articles)} {d['headline']}\n\n"
+                f"{d['summary']}\n\n💡 {d['why']}\n\n"
+                f"출처: {d['item']['source']}\n{d['item']['url']}")
+        if len(text) > THREADS_LIMIT:  # 요약부터 줄여서 제한 안에 맞춘다
+            overflow = len(text) - THREADS_LIMIT
+            cut = max(40, len(d["summary"]) - overflow - 1)
+            text = (f"{i}/{len(articles)} {d['headline']}\n\n"
+                    f"{d['summary'][:cut]}…\n\n💡 {d['why']}\n\n"
+                    f"출처: {d['item']['source']}\n{d['item']['url']}")
+        posts.append(text[:THREADS_LIMIT])
+    return posts
+
+
+def publish(state):
+    day = datetime.now(KST).strftime("%Y-%m-%d")
+    articles = state["verified"]
+    out_dir = Path(state["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Threads용 글은 항상 파일로 남긴다 (그대로 복사해 올릴 수 있게)
+    threads_posts = build_threads_posts(day, articles) if articles else \
+        [f"🎮 인디 게임 브리핑 {day}\n\n오늘은 새로 볼 만한 소식이 없어요. 내일 다시 골라올게요."]
+    (out_dir / "threads_post.txt").write_text(
+        "\n\n--- (다음 글) ---\n\n".join(threads_posts), encoding="utf-8")
+    state["threads_posts"] = threads_posts
+    state["log"].append(f"[publish] Threads용 글 {len(threads_posts)}개 생성 "
+                         f"(최대 {max(len(p) for p in threads_posts)}자) → out/threads_post.txt")
+
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL")
+    if state["dry_run"] or not webhook:
+        state["log"].append("[publish] dry-run: Discord로 보내지 않음 "
+                             f"(embed {len(build_embeds(day, articles))}개 준비됨)")
+        return state
+    resp = requests.post(webhook, json={"embeds": build_embeds(day, articles)}, timeout=20)
+    resp.raise_for_status()  # Discord 웹훅 성공 응답은 204
+    state["log"].append(f"[publish] Discord 발행 완료 (응답 {resp.status_code}, {len(articles)}건)")
+    return state
+
+
+# ---------------------------------------------------------------- 실행
+
+def run(days=14, limit=5, dry_run=True, out_dir="out"):
+    state = {"days": days, "limit": limit, "dry_run": dry_run,
+             "out_dir": out_dir, "log": []}
+    for node in (collect, select, report, verify, publish):
+        state = node(state)
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    Path(out_dir, "run_log.json").write_text(json.dumps(
+        {"log": state["log"], "selection_record": state.get("selection_record", [])},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    return state
+
+
+def self_test_verify():
+    """일부러 틀린 요약을 넣어 검수가 잡는지 확인한다."""
+    item = {"title": "Godot 4.5 released", "url": "https://example.com",
+            "source": "Godot Engine", "score": 5, "score_reasons": []}
+    wrong = {"headline": "Godot 9.9 출시, 다운로드 300만 돌파",
+             "summary": "Godot 9.9가 출시됐고 300만 다운로드를 기록했다.",
+             "why": "내년에 유료화될 예정이라 지금 받아두세요.",
+             "given": "Godot 4.5 is now available with new editor features.",
+             "item": item, "writer": "test"}
+    ok, problems = check(wrong)
+    print(f"틀린 요약 검수 결과: {'통과(문제!)' if ok else '불합격(정상)'} {problems}")
+    return 0 if not ok else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="인디 게임 뉴스레터 에이전트")
+    parser.add_argument("--days", type=int, default=14, help="최근 며칠치 수집할지")
+    parser.add_argument("--limit", type=int, default=5, help="선별할 최대 건수 (3~5)")
+    parser.add_argument("--dry-run", action="store_true", help="보내지 않고 결과만 확인")
+    parser.add_argument("--out-dir", default="out")
+    parser.add_argument("--self-test-verify", action="store_true")
+    args = parser.parse_args()
+
+    if args.self_test_verify:
+        return self_test_verify()
+
+    dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1" \
+        or not os.environ.get("DISCORD_WEBHOOK_URL")
+    state = run(days=args.days, limit=max(3, min(5, args.limit)),
+                dry_run=dry_run, out_dir=args.out_dir)
+    for line in state["log"]:
+        print(line)
+    print("\n--- Threads용 글 미리보기 ---")
+    for post in state["threads_posts"]:
+        print(post)
+        print("---")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
