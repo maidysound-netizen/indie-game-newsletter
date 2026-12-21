@@ -2,8 +2,16 @@ name: Daily Discord briefing
 
 on:
   schedule:
-    - cron: "30 22 * * *"   # 매일 07:30 KST (UTC 22:30)
-  workflow_dispatch:         # Actions 탭에서 바로 실행 가능
+    - cron: "30 22 * * *" # 매일 07:30 KST (UTC 22:30)
+  workflow_dispatch: # Actions 탭에서 바로 실행 가능
+    inputs:
+      days:
+        description: "최근 며칠치를 모을지 (0 = 어제 07:30~오늘 07:30)"
+        default: "0"
+      dry_run:
+        description: "디스코드에 올리지 않고 카드만 만들기 (시험용)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,4 +31,14 @@ jobs:
       - name: Collect, select, verify and publish
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python newsletter.py
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          DAYS: ${{ inputs.days || '0' }}
+        run: python newsletter.py --days "$DAYS"
+      - name: Keep card images (Actions 실행 화면에서 내려받기)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cards
+          path: out/cards/
+          if-no-files-found: ignore
