@@ -59,11 +59,11 @@ def base(number_label):
     d.ellipse([W - 260, -140, W + 120, 240], fill=(44, 36, 84))
     d.ellipse([-160, H - 220, 180, H + 120], fill=(52, 30, 64))
     d.text((72, 64), "인디 게임 브리핑", font=font(40, bold=True), fill=PINK)
-    d.text((72, 122), "2026-12-21", font=font(34), fill=MUTED)
+    from datetime import date
+    d.text((72, 122), date.today().isoformat(), font=font(34), fill=MUTED)
     label_w = d.textlength(number_label, font=font(40, bold=True))
     d.rounded_rectangle([W - 72 - label_w - 44, 56, W - 72, 132], radius=38, fill=ACCENT)
     d.text((W - 72 - label_w - 22, 70), number_label, font=font(40, bold=True), fill=TEXT)
-    d.text((72, H - 92), "-MAID¥$AMA-", font=font(32, bold=True), fill=MUTED)
     return img, d
 
 
@@ -76,7 +76,7 @@ ITEMS = [
      "Unity 7 프리뷰가 Unity Hub에 베타로 올라왔어요. 에디터에 CoreCLR이 드디어 올라가는 버전이라 전반적인 성능 향상이 기대돼요.",
      "메인 프로젝트를 바로 올리기보다, 복사본으로 열어보고 깨지는 곳부터 확인하는 게 안전해요.",
      "GameFromScratch"),
-    ("Godot Wild Jam\n#100 🎉",
+    ("Godot Wild Jam\n#100",
      "Godot 게임잼 Godot Wild Jam이 100회를 맞았어요. 작은 질문에서 시작해 8년이 됐다고 해요.",
      "짧은 게임잼은 프로토타입 검증용으로 좋아요. 다음 회차 일정이 뜨면 참가 여부를 미리 정해두세요.",
      "Godot Engine"),
@@ -91,11 +91,12 @@ ITEMS = [
 ]
 
 
-def cover():
-    img, d = base("오늘의 5건")
+def cover(items=None):
+    items = items or ITEMS
+    img, d = base(f"오늘의 {len(items)}건")
     y = draw_text(d, "오늘 볼 만한\n인디 게임 소식 5건", 72, 300, font(92, bold=True), TEXT, W - 144, 20)
     y += 50
-    for i, (title, *_rest) in enumerate(ITEMS, 1):
+    for i, (title, *_rest) in enumerate(items, 1):
         one_line = title.replace("\n", " ")
         d.rounded_rectangle([72, y, W - 72, y + 104], radius=24, fill=CARD)
         d.text((108, y + 26), f"{i}", font=font(44, bold=True), fill=PINK)
@@ -125,9 +126,17 @@ def item_card(i, title, summary, why, source):
 
 
 def main():
+    import argparse, json
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--items-json", help="[{title, summary, why, source}] JSON 파일")
+    args = parser.parse_args()
+    items = ITEMS
+    if args.items_json:
+        data = json.loads(Path(args.items_json).read_text())
+        items = [(d["title"], d["summary"], d["why"], d["source"]) for d in data]
     out = Path(__file__).parent / "out" / "cards"
     out.mkdir(parents=True, exist_ok=True)
-    images = [cover()] + [item_card(i, *item) for i, item in enumerate(ITEMS, 1)]
+    images = [cover(items)] + [item_card(i, *item) for i, item in enumerate(items, 1)]
     for i, img in enumerate(images):
         path = out / f"card-{i:02d}.png"
         img.save(path)
