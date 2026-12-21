@@ -16,15 +16,30 @@ PINK = (255, 110, 180)
 TEXT = (245, 245, 250)
 MUTED = (175, 178, 200)
 
-SANS = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
-SANS_BOLD = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+# (일반, 굵게) 글꼴 후보. 우분투(GitHub Actions: fonts-noto-cjk) → 맥 순서로 찾는다.
+FONT_CANDIDATES = [
+    (("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 1)),   # 1 = KR 글꼴
+    (("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0),
+     ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 6)),
+]
+
+
+def _font_files():
+    for regular, bold in FONT_CANDIDATES:
+        if Path(regular[0]).exists() and Path(bold[0]).exists():
+            return regular, bold
+    raise FileNotFoundError("한국어 글꼴을 찾지 못함 (우분투: sudo apt-get install fonts-noto-cjk)")
 
 
 def font(size, bold=False):
-    return ImageFont.truetype(SANS_BOLD if bold else SANS, size)
+    path, index = _font_files()[1 if bold else 0]
+    return ImageFont.truetype(path, size, index=index)
 
 
 def wrap(draw, text, fnt, max_width):
+    if "\n" in text:  # 줄바꿈은 그대로 살린다
+        return [l for part in text.split("\n") for l in wrap(draw, part, fnt, max_width)]
     lines, line = [], ""
     for word in text.split():
         trial = f"{line} {word}".strip()
@@ -44,14 +59,28 @@ def wrap(draw, text, fnt, max_width):
     return lines
 
 
-def draw_text(draw, text, x, y, fnt, fill, max_width, line_gap=14):
-    for line in wrap(draw, text, fnt, max_width):
+def fit_lines(draw, text, fnt, max_width, max_lines):
+    """max_lines 줄까지만 쓰고 넘치면 마지막 줄을 …로 끝낸다."""
+    lines = wrap(draw, text, fnt, max_width)
+    if len(lines) <= max_lines:
+        return lines
+    lines = lines[:max_lines]
+    last = lines[-1]
+    while last and draw.textlength(last + "…", font=fnt) > max_width:
+        last = last[:-1]
+    lines[-1] = last.rstrip() + "…"
+    return lines
+
+
+def draw_text(draw, text, x, y, fnt, fill, max_width, line_gap=14, max_lines=None):
+    lines = fit_lines(draw, text, fnt, max_width, max_lines) if max_lines else wrap(draw, text, fnt, max_width)
+    for line in lines:
         draw.text((x, y), line, font=fnt, fill=fill)
         y += fnt.size + line_gap
     return y
 
 
-def base(number_label):
+def base(number_label, day=None):
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
     # 상단 액센트 바와 장식 원
@@ -59,8 +88,10 @@ def base(number_label):
     d.ellipse([W - 260, -140, W + 120, 240], fill=(44, 36, 84))
     d.ellipse([-160, H - 220, 180, H + 120], fill=(52, 30, 64))
     d.text((72, 64), "인디 게임 브리핑", font=font(40, bold=True), fill=PINK)
-    from datetime import date
-    d.text((72, 122), date.today().isoformat(), font=font(34), fill=MUTED)
+    if day is None:  # 한국 날짜 (GitHub 서버는 UTC라 date.today()는 하루 전일 수 있다)
+        from datetime import datetime, timedelta, timezone
+        day = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    d.text((72, 122), day, font=font(34), fill=MUTED)
     label_w = d.textlength(number_label, font=font(40, bold=True))
     d.rounded_rectangle([W - 72 - label_w - 44, 56, W - 72, 132], radius=38, fill=ACCENT)
     d.text((W - 72 - label_w - 22, 70), number_label, font=font(40, bold=True), fill=TEXT)
@@ -91,13 +122,14 @@ ITEMS = [
 ]
 
 
-def cover(items=None):
+def cover(items=None, day=None):
     items = items or ITEMS
-    img, d = base(f"오늘의 {len(items)}건")
-    y = draw_text(d, "오늘 볼 만한\n인디 게임 소식 5건", 72, 300, font(92, bold=True), TEXT, W - 144, 20)
+    img, d = base(f"오늘의 {len(items)}건", day)
+    y = draw_text(d, f"오늘 볼 만한\n인디 게임 소식 {len(items)}건", 72, 300,
+                  font(92, bold=True), TEXT, W - 144, 20)
     y += 50
     for i, (title, *_rest) in enumerate(items, 1):
-        one_line = title.replace("\n", " ")
+        one_line = fit_lines(d, title.replace("\n", " "), font(40, bold=True), W - 72 - 176 - 36, 1)[0]
         d.rounded_rectangle([72, y, W - 72, y + 104], radius=24, fill=CARD)
         d.text((108, y + 26), f"{i}", font=font(44, bold=True), fill=PINK)
         d.text((176, y + 28), one_line, font=font(40, bold=True), fill=TEXT)
@@ -105,24 +137,41 @@ def cover(items=None):
     return img
 
 
-def item_card(i, title, summary, why, source):
-    img, d = base(f"{i} / 5")
-    y = 280
-    for line in title.split("\n"):
-        d.text((72, y), line, font=font(84, bold=True), fill=TEXT)
-        y += 112
+def item_card(i, title, summary, why, source, total=5, day=None):
+    img, d = base(f"{i} / {total}", day)
+    y = draw_text(d, title, 72, 280, font(72, bold=True), TEXT, W - 144, 22, max_lines=3)
     y += 36
-    y = draw_text(d, summary, 72, y, font(46), (222, 224, 238), W - 144, 18)
-    y += 48
-    # why 박스
-    why_lines = wrap(d, why, font(42), W - 144 - 72)
-    box_h = 84 + len(why_lines) * 60 + 36
-    d.rounded_rectangle([72, y, W - 72, y + box_h], radius=28, fill=CARD)
-    d.rectangle([72, y, 88, y + box_h], fill=PINK)
-    d.text((124, y + 32), "왜 중요한가", font=font(40, bold=True), fill=PINK)
-    draw_text(d, why, 124, y + 100, font(42), TEXT, W - 144 - 72, 18)
+    # why 박스 높이를 먼저 재서, 요약이 그 위까지만 오도록 줄 수를 맞춘다
+    why_lines = fit_lines(d, why, font(42), W - 144 - 72, 4) if why else []
+    box_h = (84 + len(why_lines) * 60 + 36) if why_lines else 0
+    bottom = H - 200 - (box_h + 48 if box_h else 0)
+    max_summary = max(1, (bottom - y) // (46 + 18))
+    y = draw_text(d, summary, 72, y, font(46), (222, 224, 238), W - 144, 18, max_lines=max_summary)
+    if why_lines:
+        y += 48
+        d.rounded_rectangle([72, y, W - 72, y + box_h], radius=28, fill=CARD)
+        d.rectangle([72, y, 88, y + box_h], fill=PINK)
+        d.text((124, y + 32), "왜 중요한가", font=font(40, bold=True), fill=PINK)
+        yy = y + 100
+        for line in why_lines:
+            d.text((124, yy), line, font=font(42), fill=TEXT)
+            yy += 60
     d.text((72, H - 160), f"출처: {source}", font=font(34), fill=MUTED)
     return img
+
+
+def clean(text):
+    """글꼴에 없는 이모지(🎉 등)는 네모로 찍히므로 뺀다."""
+    import re
+    text = re.sub(r"[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F\u200D]", "", text or "")
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def render(items, day=None):
+    """items: [(title, summary, why, source)] → [표지, 1번, 2번, ...] 이미지 목록"""
+    items = [tuple(clean(x) for x in item) for item in items]
+    return [cover(items, day)] + [item_card(i, *item, total=len(items), day=day)
+                                  for i, item in enumerate(items, 1)]
 
 
 def main():
@@ -136,7 +185,7 @@ def main():
         items = [(d["title"], d["summary"], d["why"], d["source"]) for d in data]
     out = Path(__file__).parent / "out" / "cards"
     out.mkdir(parents=True, exist_ok=True)
-    images = [cover(items)] + [item_card(i, *item) for i, item in enumerate(items, 1)]
+    images = render(items)
     for i, img in enumerate(images):
         path = out / f"card-{i:02d}.png"
         img.save(path)

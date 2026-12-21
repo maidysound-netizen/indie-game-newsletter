@@ -23,6 +23,16 @@ OPENAI_API_KEY=... DISCORD_WEBHOOK_URL=... python newsletter.py
 - 발행 단계는 Discord 카드 전송과 함께, Threads에 그대로 올릴 수 있는
   글 체인(각 500자 이내)을 `out/threads_post.txt`에 만듭니다.
 - 키와 웹훅 주소는 환경변수로만 받습니다. 저장소에 올리지 마세요.
+- `.env.example`을 `.env`로 복사해 값을 넣으면 실행할 때 자동으로 읽습니다
+  (이미 설정된 환경변수가 우선). 값 앞뒤의 공백·따옴표·줄바꿈은 벗겨냅니다.
+
+### 401 Unauthorized가 나올 때
+
+- 로그에 `OpenAI가 키를 거부함 (401)`이 찍히면 `OPENAI_API_KEY`가 틀렸거나 폐기된 키입니다.
+  이 경우 실행은 멈추지 않고 추출식 요약으로 계속 진행합니다.
+  [API 키 페이지](https://platform.openai.com/api-keys)에서 새 키를 받아 넣으세요.
+- `Discord가 웹훅을 거부함 (401)`이면 웹훅이 삭제됐거나 주소가 잘린 것입니다.
+  채널 설정 > 연동 > 웹후크에서 주소를 다시 복사하세요.
 
 ## 구조
 

@@ -16,7 +16,7 @@
 
 사용법:
   DRY_RUN=1 python newsletter.py          # 보내지 않고 결과만 확인 (짝 리뷰용)
-  python newsletter.py --dry-run --days 14
+  python newsletter.py --dry-run --days 14   # 하루 창 대신 최근 14일로 확인
   DISCORD_WEBHOOK_URL=... python newsletter.py   # 실제 발행
   python newsletter.py --self-test-verify        # 검수가 틀린 요약을 잡는지 테스트
 
@@ -57,11 +57,32 @@ PENALTY = [("세일/번들 홍보", -2, ["sale", "bundle", "discount", "% off", 
 
 MIN_SUMMARY = 60          # 이보다 짧은 요약은 브리핑 근거로 쓰지 않는다
 THREADS_LIMIT = 500       # Threads 게시물 글자 수 제한
-MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+DEFAULT_MODEL = "gpt-4.1-mini"   # OPENAI_MODEL 환경변수로 바꿀 수 있다
 KST = timezone(timedelta(hours=9))
 
 
 # ---------------------------------------------------------------- 유틸
+
+def load_dotenv(path=Path(__file__).with_name(".env")):
+    """같은 폴더의 .env를 읽어 환경변수로 넣는다 (이미 있는 환경변수가 우선)."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip().removeprefix("export ").strip()
+        if value.strip():
+            os.environ.setdefault(name, value)
+
+
+def env(name):
+    """환경변수를 읽되, 복사할 때 딸려 온 공백·줄바꿈(\\r 포함)·따옴표를 벗겨낸다.
+    키 앞뒤에 이런 글자가 붙으면 OpenAI/Discord가 401을 돌려준다."""
+    value = (os.environ.get(name) or "").strip().strip("\"'").strip()
+    return value or None
+
 
 def strip_tags(text):
     text = re.sub(r"<[^>]+>", " ", text or "")
@@ -135,9 +156,27 @@ def load_feed(name, url, timeout=20):
     return items
 
 
+PUBLISH_HOUR, PUBLISH_MINUTE = 7, 30   # 매일 발행 시각 (KST)
+
+
+def daily_window(now=None):
+    """어제 07:30 ~ 오늘 07:30 (KST). 예약 실행이 몇 분 늦게 돌아도 창은 그대로라
+    같은 기사가 이틀 연속 실리거나 사이에 빠지는 일이 없다."""
+    now = (now or datetime.now(timezone.utc)).astimezone(KST)
+    end = now.replace(hour=PUBLISH_HOUR, minute=PUBLISH_MINUTE, second=0, microsecond=0)
+    if now < end:
+        end -= timedelta(days=1)
+    return end - timedelta(days=1), end
+
+
 def collect(state):
     days = state["days"]
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    if days:  # --days N: 지금부터 N일 전까지 (수동 확인용)
+        start, end = datetime.now(timezone.utc) - timedelta(days=days), None
+        label = f"최근 {days}일"
+    else:     # 기본: 하루 창. 매일 새로 나온 기사만
+        start, end = daily_window()
+        label = f"{start:%m/%d %H:%M}~{end:%m/%d %H:%M} KST"
     items, dead = [], []
     for name, url in SOURCES:
         try:
@@ -146,8 +185,10 @@ def collect(state):
             dead.append(name)
             state["log"].append(f"[collect] {name} 응답 없음 ({type(exc).__name__}) - 건너뜀")
             continue
-        fresh = [it for it in feed_items if it["at"] is None or it["at"] >= cutoff]
-        state["log"].append(f"[collect] {name}: 피드 {len(feed_items)}건 중 최근 {days}일 {len(fresh)}건")
+        # 날짜 없는 글은 매일 다시 잡히므로 빼고, 창 안에 나온 글만 쓴다
+        fresh = [it for it in feed_items
+                 if it["at"] is not None and it["at"] >= start and (end is None or it["at"] < end)]
+        state["log"].append(f"[collect] {name}: 피드 {len(feed_items)}건 중 {label} {len(fresh)}건")
         items += fresh
     # 중복 제거 (같은 주소는 한 번만)
     seen, unique = set(), []
@@ -248,21 +289,36 @@ def select(state):
 
 # ---------------------------------------------------------------- LLM (선택)
 
+# LLM 호출이 실패하면(키 거부 401 등) 이번 실행 동안은 다시 부르지 않고 추출식으로 간다.
+LLM_STATUS = {"disabled": False, "reason": ""}
+
+
 def llm_json(system, user):
-    """OpenAI 키가 있을 때만 호출. 없으면 None을 돌려 추출식 경로로 간다."""
-    key = os.environ.get("OPENAI_API_KEY")
-    if not key:
+    """OpenAI 키가 있을 때만 호출. 없거나 호출이 실패하면 None을 돌려 추출식 경로로 간다."""
+    key = env("OPENAI_API_KEY")
+    if not key or LLM_STATUS["disabled"]:
         return None
-    resp = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={"Authorization": f"Bearer {key}"},
-        json={"model": MODEL, "temperature": 0,
-              "response_format": {"type": "json_object"},
-              "messages": [{"role": "system", "content": system},
-                           {"role": "user", "content": user}]},
-        timeout=60)
-    resp.raise_for_status()
-    return json.loads(resp.json()["choices"][0]["message"]["content"])
+    try:
+        resp = requests.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": env("OPENAI_MODEL") or DEFAULT_MODEL, "temperature": 0,
+                  "response_format": {"type": "json_object"},
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": user}]},
+            timeout=60)
+        if resp.status_code == 401:
+            # 키가 틀렸거나, 폐기됐거나, 다른 조직/프로젝트 키일 때. 뉴스레터는 멈추지 않는다.
+            raise RuntimeError("OpenAI가 키를 거부함 (401 Unauthorized) - "
+                               f"OPENAI_API_KEY 확인 필요 (sk-…{key[-4:]}, {len(key)}자)")
+        resp.raise_for_status()
+        return json.loads(resp.json()["choices"][0]["message"]["content"])
+    except Exception as exc:
+        LLM_STATUS["disabled"] = True
+        LLM_STATUS["reason"] = str(exc)[:200]
+        print(f"[llm] 호출 실패 → 이번 실행은 추출식으로 진행: {LLM_STATUS['reason']}",
+              file=sys.stderr)
+        return None
 
 
 # ---------------------------------------------------------------- 3. report
@@ -305,6 +361,8 @@ def report(state):
             continue
         drafted.append(draft(item))
     state["drafted"] = drafted
+    if LLM_STATUS["disabled"]:
+        state["log"].append(f"[report] LLM 사용 못 함, 추출식으로 대체: {LLM_STATUS['reason']}")
     state["log"].append(f"[report] 브리핑 {len(drafted)}건 작성 "
                          f"(작성 방식: {sorted({d['writer'] for d in drafted}) or '없음'})")
     return state
@@ -372,7 +430,7 @@ def build_embeds(day, articles):
         embeds.append({
             "title": f"{i}. {d['headline']}"[:256],
             "url": d["item"]["url"],
-            "description": (f"{d['summary']}\n\n💡 {d['why']}")[:4096],
+            "description": (d["summary"] + (f"\n\n💡 {d['why']}" if d["why"] else ""))[:4096],
             "footer": {"text": f"{d['item']['source']} · 선별 점수 {d['item']['score']}"},
             "color": 0x2B2D42,
         })
@@ -386,21 +444,57 @@ def build_threads_posts(day, articles):
              f"아래 스레드로 이어집니다 👇\n\n#인디게임 #게임개발"]
     for i, d in enumerate(articles, 1):
         text = (f"{i}/{len(articles)} {d['headline']}\n\n"
-                f"{d['summary']}\n\n💡 {d['why']}\n\n"
+                f"{d['summary']}\n\n" + (f"💡 {d['why']}\n\n" if d["why"] else "") +
                 f"출처: {d['item']['source']}\n{d['item']['url']}")
         if len(text) > THREADS_LIMIT:  # 요약부터 줄여서 제한 안에 맞춘다
             overflow = len(text) - THREADS_LIMIT
             cut = max(40, len(d["summary"]) - overflow - 1)
             text = (f"{i}/{len(articles)} {d['headline']}\n\n"
-                    f"{d['summary'][:cut]}…\n\n💡 {d['why']}\n\n"
+                    f"{d['summary'][:cut]}…\n\n" + (f"💡 {d['why']}\n\n" if d["why"] else "") +
                     f"출처: {d['item']['source']}\n{d['item']['url']}")
         posts.append(text[:THREADS_LIMIT])
     return posts
 
 
+def drop_repeated_why(articles):
+    """추출식 경로는 같은 분류면 why 문장이 똑같다. 같은 문장은 처음 한 번만 남긴다."""
+    seen, out = set(), []
+    for d in articles:
+        if d["why"] in seen:
+            d = {**d, "why": ""}
+        else:
+            seen.add(d["why"])
+        out.append(d)
+    return out
+
+
+def build_caption(day, articles):
+    """카드 이미지와 함께 보낼 짧은 글: 제목과 원문 링크 (카드는 그림이라 링크를 못 누르므로)."""
+    lines = [f"🎮 **인디 게임 브리핑 {day}**", ""]
+    for i, d in enumerate(articles, 1):
+        lines.append(f"{i}. {d['headline']}\n<{d['item']['url']}>")
+    return "\n".join(lines)[:2000]
+
+
+def build_cards(day, articles, out_dir):
+    """카드뉴스 이미지(표지 + 기사별)를 out/cards에 만들고 경로 목록을 돌려준다."""
+    from make_cards import render
+    cards_dir = Path(out_dir) / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    for old in cards_dir.glob("card-*.png"):
+        old.unlink()
+    items = [(d["headline"], d["summary"], d["why"], d["item"]["source"]) for d in articles]
+    paths = []
+    for i, img in enumerate(render(items, day)):
+        path = cards_dir / f"card-{i:02d}.png"
+        img.save(path, optimize=True)
+        paths.append(path)
+    return paths
+
+
 def publish(state):
     day = datetime.now(KST).strftime("%Y-%m-%d")
-    articles = state["verified"]
+    articles = drop_repeated_why(state["verified"])
     out_dir = Path(state["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -413,20 +507,41 @@ def publish(state):
     state["log"].append(f"[publish] Threads용 글 {len(threads_posts)}개 생성 "
                          f"(최대 {max(len(p) for p in threads_posts)}자) → out/threads_post.txt")
 
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL")
-    if state["dry_run"] or not webhook:
-        state["log"].append("[publish] dry-run: Discord로 보내지 않음 "
-                             f"(embed {len(build_embeds(day, articles))}개 준비됨)")
+    if not articles:
+        state["log"].append("[publish] 새로 실을 기사가 없어 Discord에는 보내지 않음")
         return state
-    resp = requests.post(webhook, json={"embeds": build_embeds(day, articles)}, timeout=20)
-    resp.raise_for_status()  # Discord 웹훅 성공 응답은 204
-    state["log"].append(f"[publish] Discord 발행 완료 (응답 {resp.status_code}, {len(articles)}건)")
+
+    # 카드뉴스 이미지. 만들지 못하면(글꼴 없음 등) 글 카드(embed)로 대신 보낸다
+    try:
+        cards = build_cards(day, articles, out_dir)
+        state["log"].append(f"[publish] 카드뉴스 {len(cards)}장 생성 → {out_dir}/cards/")
+    except Exception as exc:
+        cards = []
+        state["log"].append(f"[publish] 카드 생성 실패 ({exc}) → 글 카드로 대신 보냄")
+
+    webhook = env("DISCORD_WEBHOOK_URL")
+    if state["dry_run"] or not webhook:
+        state["log"].append("[publish] dry-run: Discord로 보내지 않음")
+        return state
+    if cards:
+        files = {f"files[{i}]": (p.name, p.read_bytes(), "image/png") for i, p in enumerate(cards)}
+        payload = {"content": build_caption(day, articles), "flags": 4}  # 4 = 링크 미리보기 끄기
+        resp = requests.post(webhook, data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                             files=files, timeout=60)
+    else:
+        resp = requests.post(webhook, json={"embeds": build_embeds(day, articles)}, timeout=20)
+    if resp.status_code == 401:
+        raise SystemExit("[publish] Discord가 웹훅을 거부함 (401) - 웹훅이 삭제됐거나 주소의 토큰 부분이 "
+                         "잘렸어요. Discord 채널 설정 > 연동 > 웹후크에서 주소를 다시 복사하세요.")
+    resp.raise_for_status()
+    state["log"].append(f"[publish] Discord 발행 완료 (응답 {resp.status_code}, "
+                         f"{'카드 ' + str(len(cards)) + '장' if cards else '글 카드'}, {len(articles)}건)")
     return state
 
 
 # ---------------------------------------------------------------- 실행
 
-def run(days=14, limit=5, dry_run=True, out_dir="out"):
+def run(days=0, limit=5, dry_run=True, out_dir="out"):
     state = {"days": days, "limit": limit, "dry_run": dry_run,
              "out_dir": out_dir, "log": []}
     for node in (collect, select, report, verify, publish):
@@ -454,18 +569,19 @@ def self_test_verify():
 
 def main():
     parser = argparse.ArgumentParser(description="인디 게임 뉴스레터 에이전트")
-    parser.add_argument("--days", type=int, default=14, help="최근 며칠치 수집할지")
+    parser.add_argument("--days", type=int, default=0,
+                        help="최근 며칠치 수집할지 (기본 0 = 어제 07:30~오늘 07:30 KST만)")
     parser.add_argument("--limit", type=int, default=5, help="선별할 최대 건수 (3~5)")
     parser.add_argument("--dry-run", action="store_true", help="보내지 않고 결과만 확인")
     parser.add_argument("--out-dir", default="out")
     parser.add_argument("--self-test-verify", action="store_true")
     args = parser.parse_args()
+    load_dotenv()
 
     if args.self_test_verify:
         return self_test_verify()
 
-    dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1" \
-        or not os.environ.get("DISCORD_WEBHOOK_URL")
+    dry_run = args.dry_run or env("DRY_RUN") == "1" or not env("DISCORD_WEBHOOK_URL")
     state = run(days=args.days, limit=max(3, min(5, args.limit)),
                 dry_run=dry_run, out_dir=args.out_dir)
     for line in state["log"]:
