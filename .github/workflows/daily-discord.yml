@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install Korean font (for card images)
+        run: sudo apt-get update -q && sudo apt-get install -y -q fonts-noto-cjk
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Collect, select, verify and publish
