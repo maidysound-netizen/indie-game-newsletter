@@ -18,7 +18,6 @@
 | GameFromScratch | RSS `https://gamefromscratch.com/feed/` | 채택 | Unity/Unreal 등 여러 엔진을 매일 다루는 취재 매체. 직접 발표하는 곳과 취재하는 곳을 섞어 누락을 줄임 |
 | 실습에서 쓴 7곳 (OpenAI/Google AI/TechCrunch/The Verge/MIT Tech Review/AI타임스/HF Papers) | - | 제외 | 과제 조건 |
 | Apple Developer News | RSS | 제외 | 주 1~2회 발행이라 매일 3~5건 선별 구조와 맞지 않음 |
-| 지원사업 공고 (KOCCA/K-Startup 등) | RSS | 제외 | 공개 저장소 + 짝 리뷰 과제라 개인 전략이 드러나는 분야는 부적합하다고 판단 |
 
 요약 사용 방식: RSS가 주는 요약을 근거로 쓴다. 세 소스 모두 요약이
 충분히 길어(실측 기준) 원문 페이지를 가져오지 않아도 브리핑을 쓸 수 있었다.
