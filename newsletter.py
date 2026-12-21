@@ -5,8 +5,9 @@
 나는 인디 게임 개발자에게 엔진 업데이트·게임잼·플랫폼 정책 소식을
 매일 아침 보낸다. 독자는 이 소식을 보고 오늘 작업에 반영할지 정할 수 있다.
 
-5단계 파이프라인 (노드):
-  collect -> select -> report -> verify -> publish
+LangGraph 노드 그래프:
+  collect -> select -> (뽑힌 기사 없으면 publish) -> report -> verify
+  -> (불합격 있으면 rewrite -> verify, 1회) -> publish
 
 - collect : 공식 RSS 3곳(itch.io / Godot / GameFromScratch)에서 수집
 - select  : 항목별 점수 + 소스 다양성으로 3~5건 선별, 탈락 이유 기록
@@ -32,9 +33,11 @@ import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import TypedDict
 from xml.etree import ElementTree as ET
 
 import requests
+from langgraph.graph import END, START, StateGraph
 
 # ---------------------------------------------------------------- 설정
 
@@ -376,6 +379,7 @@ def report(state):
             continue
         drafted.append(draft(item))
     state["drafted"] = drafted
+    state["pending"], state["verified"], state["failed"], state["attempt"] = list(drafted), [], [], 0
     if LLM_STATUS["disabled"]:
         state["log"].append(f"[report] LLM 사용 못 함, 추출식으로 대체: {LLM_STATUS['reason']}")
     state["log"].append(f"[report] 브리핑 {len(drafted)}건 작성 "
@@ -415,25 +419,38 @@ def check(d):
     return (not problems), problems
 
 
+MAX_REWRITE = 1   # 검수에 떨어진 건을 다시 쓰는 횟수
+
+
 def verify(state):
-    verified = []
-    for d in state["drafted"]:
+    """검수 노드: 대기 중인 초안을 근거와 대조해 통과/불합격으로 나눈다."""
+    failed = []
+    for d in state["pending"]:
         ok, problems = check(d)
-        if not ok:
-            state["log"].append(f"[verify] 불합격: {d['headline'][:40]} - {problems} → 1회 재작성")
-            # 재작성: 걸린 이유를 알려 주고 다시 쓰게 한다 (키가 없으면 추출식)
-            retry = draft({**d["item"], "summary": d["given"]}, feedback="; ".join(problems))
-            retry["writer"] = retry["writer"] + "-retry"
-            ok, problems = check(retry)
-            if ok:
-                verified.append(retry)
-                state["log"].append("[verify] 재작성 후 통과")
-                continue
+        if ok:
+            state["verified"].append(d)
+            if state["attempt"]:
+                state["log"].append(f"[verify] 재작성 후 통과: {d['headline'][:40]}")
+        elif state["attempt"] < MAX_REWRITE:
+            state["log"].append(f"[verify] 불합격: {d['headline'][:40]} - {problems} → rewrite 노드로")
+            failed.append((d, problems))
+        else:
             state["log"].append(f"[verify] 재작성 후에도 불합격 {problems} → 건너뜀 (발행은 계속)")
-            continue
-        verified.append(d)
-    state["verified"] = verified
-    state["log"].append(f"[verify] {len(state['drafted'])}건 중 {len(verified)}건 통과")
+    state["pending"], state["failed"] = [], failed
+    if not failed:
+        state["log"].append(f"[verify] {len(state['drafted'])}건 중 {len(state['verified'])}건 통과")
+    return state
+
+
+def rewrite(state):
+    """재작성 노드: 걸린 이유를 알려 주고 다시 쓴다 (키가 없으면 추출식). 다시 verify로 간다."""
+    state["attempt"] += 1
+    for d, problems in state["failed"]:
+        retry = draft({**d["item"], "summary": d["given"]}, feedback="; ".join(problems))
+        retry["writer"] = retry["writer"] + "-retry"
+        state["pending"].append(retry)
+    state["log"].append(f"[rewrite] {len(state['pending'])}건 재작성 ({state['attempt']}회차) → verify로")
+    state["failed"] = []
     return state
 
 
@@ -511,7 +528,7 @@ def build_cards(day, articles, out_dir):
 
 def publish(state):
     day = datetime.now(KST).strftime("%Y-%m-%d")
-    articles = drop_repeated_why(state["verified"])
+    articles = drop_repeated_why(state.get("verified", []))
     out_dir = Path(state["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -558,11 +575,53 @@ def publish(state):
 
 # ---------------------------------------------------------------- 실행
 
+# ---------------------------------------------------------------- LangGraph 그래프
+
+class State(TypedDict, total=False):
+    days: int
+    limit: int
+    dry_run: bool
+    out_dir: str
+    log: list
+    collected: list
+    picked: list
+    selection_record: list
+    drafted: list
+    pending: list
+    verified: list
+    failed: list
+    attempt: int
+    threads_posts: list
+
+
+def after_select(state):
+    """뽑힌 기사가 없으면 작성·검수를 건너뛰고 바로 발행 노드로 (발행 노드가 '보낼 게 없음' 처리)."""
+    return "report" if state.get("picked") else "publish"
+
+
+def after_verify(state):
+    """불합격이 있으면 rewrite 노드로 한 번 돌아가고, 없으면 발행으로."""
+    return "rewrite" if state.get("failed") else "publish"
+
+
+def build_graph():
+    g = StateGraph(State)
+    for name, node in (("collect", collect), ("select", select), ("report", report),
+                       ("verify", verify), ("rewrite", rewrite), ("publish", publish)):
+        g.add_node(name, node)
+    g.add_edge(START, "collect")
+    g.add_edge("collect", "select")
+    g.add_conditional_edges("select", after_select, {"report": "report", "publish": "publish"})
+    g.add_edge("report", "verify")
+    g.add_conditional_edges("verify", after_verify, {"rewrite": "rewrite", "publish": "publish"})
+    g.add_edge("rewrite", "verify")
+    g.add_edge("publish", END)
+    return g.compile()
+
+
 def run(days=0, limit=5, dry_run=True, out_dir="out"):
-    state = {"days": days, "limit": limit, "dry_run": dry_run,
-             "out_dir": out_dir, "log": []}
-    for node in (collect, select, report, verify, publish):
-        state = node(state)
+    state = build_graph().invoke({"days": days, "limit": limit, "dry_run": dry_run,
+                                  "out_dir": out_dir, "log": []})
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     Path(out_dir, "run_log.json").write_text(json.dumps(
         {"log": state["log"], "selection_record": state.get("selection_record", [])},
@@ -592,8 +651,13 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="보내지 않고 결과만 확인")
     parser.add_argument("--out-dir", default="out")
     parser.add_argument("--self-test-verify", action="store_true")
+    parser.add_argument("--graph", action="store_true", help="LangGraph 구조도(mermaid)만 출력")
     args = parser.parse_args()
     load_dotenv()
+
+    if args.graph:
+        print(build_graph().get_graph().draw_mermaid())
+        return 0
 
     if args.self_test_verify:
         return self_test_verify()

@@ -36,5 +36,8 @@ OPENAI_API_KEY=... DISCORD_WEBHOOK_URL=... python newsletter.py
 
 ## 구조
 
-`collect → select → report → verify → publish` 5단계.
+LangGraph `StateGraph` 노드 그래프:
+`collect → select → report → verify (→ rewrite → verify) → publish`.
+뽑힌 기사가 없으면 select에서 바로 publish로 가고, 검수 불합격 건은 rewrite 노드에서 한 번 다시 쓴다.
+`python newsletter.py --graph`로 그래프 구조를 출력할 수 있다.
 자세한 설계와 실행 기록은 [REPORT.md](REPORT.md)를 보세요.

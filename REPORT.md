@@ -39,16 +39,30 @@
 
 ## 4. 전체 구조도
 
+LangGraph `StateGraph`로 만든 노드 6개짜리 그래프다. 노드마다 공유 상태(`State`)를 받아 자기 칸을 채워 넘긴다.
+갈림길 두 곳은 조건부 엣지로 정한다. `python newsletter.py --graph`를 실행하면 실제 그래프를 mermaid로 출력한다.
+
 ```mermaid
-flowchart LR
-    A[collect<br/>RSS 3곳 수집] --> B[select<br/>점수 선별 3~5건<br/>탈락 이유 기록]
-    B --> C[report<br/>headline/summary/why]
+flowchart TD
+    S([START<br/>매일 07:30 GitHub Actions]) --> A[collect<br/>RSS 3곳에서 어제 07:30~오늘 07:30 새 글]
+    A --> B[select<br/>점수 선별 3~5건<br/>같은 엔진·버전 중복 제거, 탈락 이유 기록]
+    B -->|뽑힌 기사 있음| C[report<br/>AI가 한국어로 headline·summary·why<br/>키 없으면 추출식]
+    B -->|0건| E
     C --> D[verify<br/>숫자·버전 코드 대조<br/>+ LLM 판정]
-    D -->|통과| E[publish<br/>Discord 카드 +<br/>Threads용 글 생성]
-    D -->|불합격| F[1회 재작성]
-    F -->|통과| E
-    F -->|또 불합격| G[건너뜀<br/>이유 로그, 발행 계속]
+    D -->|불합격 있음, 1회| F[rewrite<br/>걸린 이유를 알려 주고 다시 쓰기]
+    F --> D
+    D -->|모두 처리됨<br/>또 불합격이면 그 건만 건너뜀| E[publish<br/>카드뉴스 6장 + 원문 링크 → Discord<br/>새 기사 없으면 보내지 않음]
+    E --> Z([END])
 ```
+
+| 노드 | 하는 일 | 상태에 채우는 칸 |
+|---|---|---|
+| collect | RSS 3곳 수집, 하루 창으로 자르기 | `collected` |
+| select | 점수 매기기, 중복 제거, 3~5건 선별 | `picked`, `selection_record` |
+| report | 한국어 브리핑 초안 | `drafted`, `pending` |
+| verify | 근거 대조, 통과/불합격 나누기 | `verified`, `failed` |
+| rewrite | 불합격 건을 이유와 함께 다시 쓰기 (최대 1회) | `pending`, `attempt` |
+| publish | 카드 이미지 만들고 Discord 발행 | `threads_posts` |
 
 ## 5. 실행 기록
 
