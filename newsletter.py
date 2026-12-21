@@ -108,9 +108,23 @@ def link_key(url):
     return re.sub(r"utm_\w+=[^&]*&?", "", url or "").rstrip("?&/")
 
 
+MONTHS = {  # 영어 달 이름 → 숫자 ("may"는 조동사와 겹쳐서 뺀다)
+    "jan": "1", "january": "1", "feb": "2", "february": "2", "mar": "3", "march": "3",
+    "apr": "4", "april": "4", "jun": "6", "june": "6", "jul": "7", "july": "7",
+    "aug": "8", "august": "8", "sep": "9", "sept": "9", "september": "9",
+    "oct": "10", "october": "10", "nov": "11", "november": "11", "dec": "12", "december": "12",
+}
+
+
 def numbers_in(text):
     """버전·금액·날짜처럼 틀리면 안 되는 숫자 토큰을 뽑는다."""
     return set(re.findall(r"\d+(?:[.,]\d+)*%?", text or ""))
+
+
+def source_numbers(text):
+    """원문 숫자 + 영어 달 이름을 숫자로 바꾼 것 (Dec 15th → '12월 15일'은 번역이지 새 사실이 아니다)."""
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    return numbers_in(text) | {MONTHS[w] for w in words if w in MONTHS}
 
 
 # ---------------------------------------------------------------- 1. collect
@@ -332,14 +346,15 @@ WHY_BY_CATEGORY = {
 }
 
 
-def draft(item):
+def draft(item, feedback=None):
     given = item["summary"]
+    fix = f"\n\n[이전 답이 검수에서 걸린 이유 - 이 부분을 고쳐서 다시 쓰세요]\n{feedback}" if feedback else ""
     out = llm_json(
         "당신은 인디 게임 개발자를 위한 뉴스레터 편집자입니다. "
         "받은 요약에 있는 내용만으로 한국어 브리핑을 씁니다. "
         "headline, summary, why 세 칸을 JSON으로 답하세요. "
         "why는 독자에게 어떤 의미인지 한 문장, 새 숫자나 사실을 만들지 마세요.",
-        f"[제목]\n{item['title']}\n\n[받은 요약]\n{given}")
+        f"[제목]\n{item['title']}\n\n[받은 요약]\n{given}{fix}")
     if out and out.get("headline") and out.get("summary"):
         return {"headline": out["headline"], "summary": out["summary"],
                 "why": out.get("why", ""), "given": given, "item": item, "writer": "llm"}
@@ -373,7 +388,7 @@ def report(state):
 def check(d):
     """근거(받은 요약)와 대조. (통과 여부, 실패 이유 목록)"""
     problems = []
-    given_numbers = numbers_in(d["given"] + " " + d["item"]["title"])
+    given_numbers = source_numbers(d["given"] + " " + d["item"]["title"])
     for field in ("headline", "summary"):
         extra = numbers_in(d[field]) - given_numbers
         if extra:
@@ -388,8 +403,10 @@ def check(d):
     # LLM 판정 (키가 있을 때): 과장/잘못된 해석 검사
     verdict = llm_json(
         "브리핑이 받은 요약으로 뒷받침되는지 검사하세요. "
-        "headline과 summary는 받은 요약에 근거해야 하고, why는 해석은 괜찮지만 "
-        "새 숫자·이름·날짜를 주장하면 불합격입니다. "
+        "headline과 summary는 받은 요약에 근거해야 합니다. 번역, 날짜·단위 표기 바꾸기는 문제가 아닙니다. "
+        "why는 독자(인디 게임 개발자)에게 어떤 의미인지 말하는 해석·조언 칸이라, "
+        "해석이나 권유가 들어가는 것은 합격입니다. "
+        "why가 받은 요약에 없는 새 숫자·회사/사람 이름·날짜·출시 여부를 사실처럼 주장할 때만 불합격입니다. "
         '{"pass": true/false, "reason": "이유"} JSON으로 답하세요.',
         f"[받은 요약]\n{d['given']}\n\n[headline]\n{d['headline']}\n"
         f"[summary]\n{d['summary']}\n[why]\n{d['why']}")
@@ -404,9 +421,9 @@ def verify(state):
         ok, problems = check(d)
         if not ok:
             state["log"].append(f"[verify] 불합격: {d['headline'][:40]} - {problems} → 1회 재작성")
-            # 재작성: 추출식으로 다시 써서 근거 밖 내용을 제거
-            retry = draft({**d["item"], "summary": d["given"]})
-            retry["writer"] = "extractive-retry"
+            # 재작성: 걸린 이유를 알려 주고 다시 쓰게 한다 (키가 없으면 추출식)
+            retry = draft({**d["item"], "summary": d["given"]}, feedback="; ".join(problems))
+            retry["writer"] = retry["writer"] + "-retry"
             ok, problems = check(retry)
             if ok:
                 verified.append(retry)
