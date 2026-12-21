@@ -1,5 +1,7 @@
 # [실습 프로젝트] 나만의 뉴스레터 에이전트 보고서
 
+> 2026-12-21 작성 · 코드: [`newsletter.py`](newsletter.py) (LangGraph) · 카드: [`make_cards.py`](make_cards.py) · 자동 실행: [`.github/workflows/daily-discord.yml`](.github/workflows/daily-discord.yml) · 발표 자료: [`docs/presentation.pptx`](docs/presentation.pptx)
+
 ## 1. 분야와 독자
 
 나는 **인디 게임 개발자**에게 **엔진 업데이트·게임잼·플랫폼 정책 소식**을
@@ -66,7 +68,7 @@ flowchart TD
 
 ## 5. 실행 기록
 
-### 2026-12-21 dry-run (키 없이 추출식 경로)
+### 2026-12-21 dry-run 1 (키 없이 추출식 경로, 내 PC)
 
 ```
 [collect] itch.io: 피드 531건 중 최근 14일 1건
@@ -105,7 +107,8 @@ Discord 서버 #일반 채널에 웹후크로 발행했다. 카드 생성은 `ma
 
 같은 내용을 Threads에도 글 체인으로 발행하기 시작했으나(소개글 + 1·2번 게시),
 Threads 게시 한도(최근 24시간, 연결 계정 합산)에 걸려 나머지는 미뤄졌다.
-한도가 풀린 뒤 카드뉴스 캐러셀로 발행할 예정이다. 이 경험으로
+다음 날 아침 카드뉴스 캐러셀로 다시 올리려 했지만 그것도 막혀 아직 올리지 못했다.
+지금 자동 발행은 Discord만 하고, Threads는 다음 과제로 남겼다. 이 경험으로
 "발행 채널마다 한도와 형식이 다르다"는 것을 확인했고, 그래서 발행 단계를
 Discord 카드뉴스 / Threads 글 체인 / Threads 캐러셀로 나눠 준비하게 됐다.
 
@@ -113,8 +116,46 @@ Discord 카드뉴스 / Threads 글 체인 / Threads 캐러셀로 나눠 준비�
 예약해 두었다. 처음에는 AI 에이전트(뮤즈)의 예약으로 돌렸으나 401 오류로 발행되지 않아,
 GitHub Actions(`.github/workflows/daily-discord.yml`)로 옮겼다. 자세한 경위는 6장 회고에 적었다.
 
-<!-- 발행 화면 캡처를 여기에 넣기 -->
-(발행 캡처 추가 예정)
+#### GitHub Actions 실제 발행 (AI 한국어 작성)
+
+2026-12-21, 학교 Discord 채널 **#인디게임브리핑정보**에 GitHub Actions로 실제 발행했다
+(실행 [50755412163](https://github.com/maidysound-netizen/indie-game-newsletter/actions/runs/50755412163), 시험이라 최근 14일치로 실행).
+
+```
+[collect] itch.io: 피드 531건 중 최근 14일 1건
+[collect] Godot Engine: 피드 15건 중 최근 14일 3건
+[collect] GameFromScratch: 피드 10건 중 최근 14일 10건
+[collect] 총 14건 수집, 응답 없음 없음
+[select] 후보 14건 중 5건 선별 (점수 [8, 6, 5, 5, 5])
+[select] 탈락 예: Godot 4.8 Released (점수 5, 같은 사건 중복 (엔진+버전 동일))
+[select] 탈락 예: Unity 6.7 Released (점수 5, GameFromScratch에서 이미 2건 선별)
+[report] 브리핑 5건 작성 (작성 방식: ['llm'])
+[verify] 5건 중 5건 통과
+[publish] 카드뉴스 6장 생성 → out/cards/
+[publish] Discord 발행 완료 (응답 200, 카드 6장, 5건)
+```
+
+실제로 올라간 카드 6장(표지 + 기사 5건):
+
+![Discord에 발행한 카드뉴스 6장](docs/discord_cards_2026-12-21.png)
+
+4번 s&box 카드의 "2025년 12월 15일"은 검수가 놓친 오류다(6장 회고 참고).
+
+#### LangGraph 전환 후 시험 실행 (rewrite 노드 동작 확인)
+
+파이프라인을 LangGraph `StateGraph`로 바꾼 뒤 발행 없이 돌린 실행
+([50757519063](https://github.com/maidysound-netizen/indie-game-newsletter/actions/runs/50757519063)).
+검수에서 떨어진 1건이 rewrite 노드로 가서 다시 쓴 뒤 통과했다.
+
+```
+[report] 브리핑 5건 작성 (작성 방식: ['llm'])
+[verify] 불합격: Godot Wild Jam, 100회 맞이하며 1만 게임 돌파 도전 - ["headline에 근거에 없는 숫자 ['1']", "summary에 근거에 없는 숫자 ['1']"] → rewrite 노드로
+[rewrite] 1건 재작성 (1회차) → verify로
+[verify] 재작성 후 통과: Godot Wild Jam, 100번째 에디션 맞이하며 10,000개 게
+[verify] 5건 중 5건 통과
+[publish] 카드뉴스 6장 생성 → out/cards/
+[publish] dry-run: Discord로 보내지 않음
+```
 
 ## 6. 회고
 
@@ -122,10 +163,13 @@ GitHub Actions(`.github/workflows/daily-discord.yml`)로 옮겼다. 자세한 �
   "왜 이 5건인가"를 로그로 보여줄 수 있어야 뉴스레터를 믿고 볼 수 있다고 봤다.
   같은 사건이 두 소스에서 중복으로 뽑히는 문제(Godot 4.8 RC/출시)도
   실측에서 발견해 엔진+버전 기준으로 걸러냈다.
-- 아쉬운 부분: 키 없는 추출식 경로는 영어 요약이 그대로 나간다.
-  LLM 경로에서는 한국어 브리핑으로 바뀌지만, 폴백 품질은 더 다듬을 수 있다.
-- 앞으로 고치고 싶은 부분: 독자 반응(클릭/답글)을 선별 점수에 반영하기.
-  (GitHub Actions 자동 실행과 같은 기사 반복 방지는 아래 경위를 거쳐 반영했다.)
+- 아쉬운 부분: 검수가 놓친 오류가 실제 발행에 나갔다. s&box 카드에 "2025년 12월 15일부터 무료"라고 썼는데,
+  원문에는 연도 없이 "Dec 15th"만 있었다. 2025는 원문의 다른 문장(첫 출시 2025년 2월)에 있던 숫자라
+  숫자 대조를 통과했다. 숫자가 원문에 있는지만 보고, 어느 문장에 붙어 있었는지는 보지 않는 한계다.
+  또 AI 호출이 실패하는 날은 추출식으로 바뀌어 영어 요약이 나간다.
+- 앞으로 고치고 싶은 부분: 날짜·숫자가 원문의 어느 문장에서 왔는지까지 검수하기,
+  Threads도 한도에 맞춰 카드 캐러셀로 자동 발행하기, 독자 반응(클릭/답글)을 선별 점수에 반영하기.
+  (같은 기사 반복 방지와 GitHub Actions 자동 실행은 아래 경위를 거쳐 반영했다.)
 
 ### 자동 발행이 꼬인 경위 (2026-12-21)
 
@@ -189,5 +233,8 @@ GitHub Actions(`.github/workflows/daily-discord.yml`)로 옮겼다. 자세한 �
 
 **남은 것**
 
-- 한국어 요약은 AI 키가 있어야 자동으로 나온다. 키를 GitHub 비밀값에 넣기 전까지는 영어 요약이 나간다.
-- GitHub 서버에서는 itch.io RSS가 응답하지 않아(HTTPError) 그 소스가 빠진다.
+- AI 키를 GitHub 비밀값(`OPENAI_API_KEY`)에 넣은 뒤로는 한국어로 작성된다(위 실제 발행 기록).
+  처음 시험에서 5건 중 2건이 검수에 떨어졌는데, 원인은 영어 날짜를 옮기며 생긴 달 숫자(Dec → 12월)와
+  "왜 중요한가"의 해석까지 막던 AI 판정이었다. 번역된 날짜는 허용하고, 재작성 때 걸린 이유를 알려 주게 고쳤다.
+- GitHub 서버에서 itch.io RSS가 첫 실행에서는 응답하지 않았고(HTTPError), 이후 실행에서는 정상으로 수집됐다.
+  응답하지 않는 날은 그 소스만 빠지고 나머지로 진행한다.

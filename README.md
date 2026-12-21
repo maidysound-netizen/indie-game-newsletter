@@ -3,6 +3,16 @@
 나는 인디 게임 개발자에게 엔진 업데이트·게임잼·플랫폼 정책 소식을 매일 아침 보낸다.
 독자는 이 소식을 보고 오늘 작업에 반영할지 정할 수 있다.
 
+매일 07:30(KST) GitHub Actions가 RSS 3곳에서 하루치 새 글을 모아 3~5건을 고르고,
+AI가 한국어로 요약한 뒤 검수를 거쳐 **카드뉴스 이미지**로 Discord 채널에 보낸다.
+
+- **보고서(제출물): [REPORT.md](REPORT.md)** — 분야와 독자, 소스 채택표, 선별 방법, 구조도, 실행 기록, 회고
+- **발표 자료: [docs/presentation.pptx](docs/presentation.pptx)** — 10장, 키노트·파워포인트로 열림 (발표자 노트에 대본)
+- 코드: [newsletter.py](newsletter.py) (LangGraph) · 카드 이미지: [make_cards.py](make_cards.py)
+- 자동 실행: [.github/workflows/daily-discord.yml](.github/workflows/daily-discord.yml) (매일 07:30 KST)
+
+![실제 발행한 카드뉴스](docs/discord_cards_2026-12-21.png)
+
 ## 실행
 
 ```bash
@@ -14,7 +24,7 @@ DRY_RUN=1 python newsletter.py
 # 검수가 틀린 요약을 잡는지 테스트
 python newsletter.py --self-test-verify
 
-# 실제 발행 (Discord 카드 전송 + Threads용 글 생성)
+# 실제 발행 (Discord 카드뉴스 전송 + Threads용 글 생성)
 OPENAI_API_KEY=... DISCORD_WEBHOOK_URL=... python newsletter.py
 ```
 
