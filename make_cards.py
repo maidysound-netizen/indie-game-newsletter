@@ -137,6 +137,19 @@ def cover(items=None, day=None):
     return img
 
 
+def empty_card(day=None, sources="itch.io · Godot Engine · GameFromScratch"):
+    """새 기사가 없는 날 올리는 안내 카드 1장."""
+    img, d = base("새 소식 0건", day)
+    y = draw_text(d, "오늘은\n새 소식이 없어요", 72, 330, font(100, bold=True), TEXT, W - 144, 24)
+    y += 60
+    d.rounded_rectangle([72, y, W - 72, y + 250], radius=28, fill=CARD)
+    yy = draw_text(d, "어제 07:30 ~ 오늘 07:30 사이에", 112, y + 44, font(40), MUTED, W - 224, 14)
+    yy = draw_text(d, sources, 112, yy + 6, font(40, bold=True), TEXT, W - 224, 14, max_lines=2)
+    draw_text(d, "에 새로 올라온 글이 없었어요.", 112, yy + 6, font(40), MUTED, W - 224, 14)
+    draw_text(d, "내일 아침 07:30에 다시 골라올게요.", 72, y + 320, font(44, bold=True), PINK, W - 144, 14)
+    return img
+
+
 def item_card(i, title, summary, why, source, total=5, day=None):
     img, d = base(f"{i} / {total}", day)
     y = draw_text(d, title, 72, 280, font(72, bold=True), TEXT, W - 144, 22, max_lines=3)

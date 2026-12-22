@@ -542,8 +542,7 @@ def publish(state):
                          f"(최대 {max(len(p) for p in threads_posts)}자) → out/threads_post.txt")
 
     if not articles:
-        state["log"].append("[publish] 새로 실을 기사가 없어 Discord에는 보내지 않음")
-        return state
+        return publish_empty(state, day, out_dir)
 
     # 카드뉴스 이미지. 만들지 못하면(글꼴 없음 등) 글 카드(embed)로 대신 보낸다
     try:
@@ -570,6 +569,33 @@ def publish(state):
     resp.raise_for_status()
     state["log"].append(f"[publish] Discord 발행 완료 (응답 {resp.status_code}, "
                          f"{'카드 ' + str(len(cards)) + '장' if cards else '글 카드'}, {len(articles)}건)")
+    return state
+
+
+def publish_empty(state, day, out_dir):
+    """새 기사가 없는 날: '오늘은 새 소식이 없어요' 카드 1장을 보낸다."""
+    try:
+        sys.path.insert(0, str(Path(__file__).parent))
+        from make_cards import empty_card
+        card_dir = out_dir / "cards"
+        card_dir.mkdir(parents=True, exist_ok=True)
+        card = card_dir / "card-00.png"
+        empty_card(day, " · ".join(name for name, _ in SOURCES)).save(card)
+        state["log"].append(f"[publish] 새로 실을 기사가 없어 '오늘은 새 소식이 없어요' 카드 1장 생성 → {card}")
+    except Exception as exc:
+        state["log"].append(f"[publish] 새 소식 없음 카드 생성 실패 ({exc}) → Discord에는 보내지 않음")
+        return state
+    webhook = env("DISCORD_WEBHOOK_URL")
+    if state["dry_run"] or not webhook:
+        state["log"].append("[publish] dry-run: Discord로 보내지 않음")
+        return state
+    payload = {"content": f"🎮 인디 게임 브리핑 {day} · 오늘은 새 소식이 없어요"}
+    resp = requests.post(webhook, data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                         files={"files[0]": (card.name, card.read_bytes(), "image/png")}, timeout=60)
+    if resp.status_code == 401:
+        raise SystemExit("[publish] Discord가 웹훅을 거부함 (401) - 웹후크 주소를 다시 복사하세요.")
+    resp.raise_for_status()
+    state["log"].append(f"[publish] Discord 발행 완료 (응답 {resp.status_code}, 새 소식 없음 안내 카드 1장)")
     return state
 
 
