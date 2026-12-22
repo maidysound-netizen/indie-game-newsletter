@@ -37,7 +37,7 @@ jobs:
                 --json databaseId,createdAt --jq ".[] | select(.createdAt >= \"$since\") | .databaseId")
           for id in $ids; do
             [ "$id" = "$GITHUB_RUN_ID" ] && continue
-            if gh run view "$id" -R "$GITHUB_REPOSITORY" --log 2>/dev/null | grep -q "Discord 발행 완료"; then
+            if gh run view "$id" -R "$GITHUB_REPOSITORY" --log 2>/dev/null | grep -q '\[publish\] Discord 발행 완료'; then
               echo "오늘($today KST) 이미 발행함 (실행 $id) → 이번 실행은 건너뜀"
               echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
