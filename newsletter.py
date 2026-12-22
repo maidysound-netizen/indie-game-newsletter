@@ -215,6 +215,7 @@ def collect(state):
             seen.add(key)
             unique.append(it)
     state["collected"] = unique
+    state["dead_sources"] = list(dead)
     state["log"].append(
         f"[collect] 총 {len(unique)}건 수집" + (f", 응답 없음 {dead}" if dead else ", 응답 없음 없음"))
     return state
@@ -580,7 +581,9 @@ def publish_empty(state, day, out_dir):
         card_dir = out_dir / "cards"
         card_dir.mkdir(parents=True, exist_ok=True)
         card = card_dir / "card-00.png"
-        empty_card(day, " · ".join(name for name, _ in SOURCES)).save(card)
+        dead = set(state.get("dead_sources", []))
+        alive = [name for name, _ in SOURCES if name not in dead] or [name for name, _ in SOURCES]
+        empty_card(day, " · ".join(alive)).save(card)
         state["log"].append(f"[publish] 새로 실을 기사가 없어 '오늘은 새 소식이 없어요' 카드 1장 생성 → {card}")
     except Exception as exc:
         state["log"].append(f"[publish] 새 소식 없음 카드 생성 실패 ({exc}) → Discord에는 보내지 않음")
@@ -610,6 +613,7 @@ class State(TypedDict, total=False):
     out_dir: str
     log: list
     collected: list
+    dead_sources: list
     picked: list
     selection_record: list
     drafted: list
